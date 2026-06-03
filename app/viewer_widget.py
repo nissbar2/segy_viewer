@@ -70,7 +70,7 @@ class ViewerWidget(QWidget):
         data = np.asarray(sr.data, dtype=np.float32) * float(gain)
 
         # Orientation + extent so axes show physical coordinates.
-        if sr.axis in ("inline", "xline"):
+        if sr.axis in ("inline", "xline", "random"):
             img = data.T  # (samples, spatial)
             extent = [
                 float(sr.x_coords[0]), float(sr.x_coords[-1]),
@@ -96,7 +96,10 @@ class ViewerWidget(QWidget):
         )
         self.ax.set_xlabel(sr.x_label)
         self.ax.set_ylabel(sr.y_label)
-        self.ax.set_title(f"{sr.axis.capitalize()} {sr.index}")
+        if sr.axis == "random":
+            self.ax.set_title(f"Random line ({sr.data.shape[0]} traces)")
+        else:
+            self.ax.set_title(f"{sr.axis.capitalize()} {sr.index}")
 
         if self._colorbar is None:
             self._colorbar = self.figure.colorbar(im, ax=self.ax, shrink=0.8, label="Amplitude")

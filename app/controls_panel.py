@@ -59,8 +59,8 @@ class ControlsPanel(QWidget):
         root.addWidget(axis_box)
 
         # Slice index
-        idx_box = QGroupBox("Slice index")
-        idx_layout = QVBoxLayout(idx_box)
+        self.idx_box = QGroupBox("Slice index")
+        idx_layout = QVBoxLayout(self.idx_box)
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.spin_index = QSpinBox()
         srow = QHBoxLayout()
@@ -69,7 +69,7 @@ class ControlsPanel(QWidget):
         idx_layout.addLayout(srow)
         self.lbl_index = QLabel("—")
         idx_layout.addWidget(self.lbl_index)
-        root.addWidget(idx_box)
+        root.addWidget(self.idx_box)
         self.slider.valueChanged.connect(self._on_slider)
         self.spin_index.valueChanged.connect(self._on_spin)
 
@@ -154,10 +154,18 @@ class ControlsPanel(QWidget):
 
     def select_axis(self, axis: str) -> None:
         rb = {"inline": self.rb_inline, "xline": self.rb_xline, "time": self.rb_time}[axis]
-        rb.setChecked(True)
+        if rb.isChecked():
+            self._on_axis(axis)
+        else:
+            rb.setChecked(True)
 
     def step(self, delta: int) -> None:
+        if not self.idx_box.isEnabled():
+            return
         self.spin_index.setValue(self.spin_index.value() + delta)
+
+    def set_index_enabled(self, enabled: bool) -> None:
+        self.idx_box.setEnabled(enabled)
 
     # -- internal handlers ----------------------------------------------
     def _axis_array(self, axis: str) -> np.ndarray:

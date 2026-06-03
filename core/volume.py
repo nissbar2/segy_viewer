@@ -25,6 +25,8 @@ class SeismicVolume:
     binary_header: dict          # raw segyio binary header fields
     data: Optional[np.ndarray] = None   # shape: (IL, XL, T) or None if lazy
     lazy: bool = False
+    trace_x: Optional[np.ndarray] = None  # (n_inlines, n_xlines) real-world X
+    trace_y: Optional[np.ndarray] = None  # (n_inlines, n_xlines) real-world Y
 
     @property
     def n_inlines(self) -> int:

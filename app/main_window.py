@@ -15,14 +15,35 @@ from PyQt6.QtWidgets import (
 )
 
 from core import exporter, slicer
+from core.random_line import extract_random_line
 from core.slicer import SliceResult
 from core.volume import SeismicVolume
 from utils.colormap import next_colormap
 
+from .comparison_dialog import ComparisonDialog
 from .controls_panel import ControlsPanel
 from .export_dialog import ExportDialog, ExportOptions
+from .random_line_dialog import RandomLineDialog
 from .segy_loader import SegyLoader, SegyLoadError
 from .viewer_widget import ViewerWidget
+
+
+class LoadWorker(QThread):
+    """Loads a SEG-Y file off the GUI thread."""
+
+    finished_ok = pyqtSignal(object)   # SeismicVolume
+    failed = pyqtSignal(str)
+
+    def __init__(self, loader: "SegyLoader", path: str) -> None:
+        super().__init__()
+        self._loader = loader
+        self._path = path
+
+    def run(self) -> None:
+        try:
+            self.finished_ok.emit(self._loader.load(self._path))
+        except Exception as exc:  # noqa: BLE001
+            self.failed.emit(f"{exc}\n\n{traceback.format_exc()}")
 
 
 class ExportWorker(QThread):
@@ -62,6 +83,23 @@ class ExportWorker(QThread):
             self.failed.emit(f"{exc}\n\n{traceback.format_exc()}")
 
 
+class RandomLineWorker(QThread):
+    """Extracts a potentially disk-heavy random line off the GUI thread."""
+
+    finished_ok = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, volume, vertices, loader) -> None:
+        super().__init__()
+        self._args = (volume, vertices, loader)
+
+    def run(self) -> None:
+        try:
+            self.finished_ok.emit(extract_random_line(*self._args))
+        except Exception as exc:  # noqa: BLE001
+            self.failed.emit(f"{exc}\n\n{traceback.format_exc()}")
+
+
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -72,6 +110,9 @@ class MainWindow(QMainWindow):
         self._volume: Optional[SeismicVolume] = None
         self._current_slice: Optional[SliceResult] = None
         self._worker: Optional[ExportWorker] = None
+        self._slice_worker: Optional[RandomLineWorker] = None
+        self._load_worker: Optional[LoadWorker] = None
+        self._load_progress: Optional[QProgressDialog] = None
 
         self._build_ui()
         self._build_menu()
@@ -118,6 +159,14 @@ class MainWindow(QMainWindow):
         self._add_action(export_menu, "Export current slice (PNG)", "Ctrl+S", self._quick_export_png)
         self._add_action(export_menu, "Export range…", "Ctrl+Shift+S", self._open_export_dialog)
 
+        tools_menu = menubar.addMenu("&Tools")
+        self._random_line_action = self._add_action(
+            tools_menu, "Random Line…", "Ctrl+L", self._open_random_line
+        )
+        self._random_line_action.setEnabled(False)
+        self._add_action(tools_menu, "Compare Two Volumes…", "Ctrl+Shift+L",
+                         self._open_comparison)
+
         help_menu = menubar.addMenu("&Help")
         self._add_action(help_menu, "About", None, self._about)
 
@@ -152,24 +201,39 @@ class MainWindow(QMainWindow):
         self._load_path(path)
 
     def _load_path(self, path: str) -> None:
-        try:
-            self._loader.close()
-            self._loader = SegyLoader()
-            try:
-                volume = self._loader.load(path)
-            except SegyLoadError:
-                volume = self._prompt_manual_dims(path)
-                if volume is None:
-                    return
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.critical(
-                self, "Load error",
-                f"Could not load file:\n{exc}\n\n{traceback.format_exc()}",
-            )
+        if self._slice_worker is not None and self._slice_worker.isRunning():
+            QMessageBox.information(self, "Load", "Wait for random-line extraction to finish.")
             return
+        if self._load_worker is not None and self._load_worker.isRunning():
+            return
+
+        self._loader.close()
+        self._loader = SegyLoader()
+
+        progress = QProgressDialog(
+            f"Scanning {os.path.basename(path)}…", None, 0, 0, self
+        )
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setValue(0)
+        self._load_progress = progress
+
+        worker = LoadWorker(self._loader, path)
+        self._load_worker = worker
+        worker.finished_ok.connect(lambda vol: self._load_finished(vol, path))
+        worker.failed.connect(self._load_failed)
+        worker.start()
+
+    def _load_finished(self, volume: "SeismicVolume", path: str) -> None:
+        if self._load_progress is not None:
+            self._load_progress.reset()
+            self._load_progress = None
+        self._load_worker = None
 
         self._volume = volume
         self.controls.set_volume(volume)
+        self.controls.set_index_enabled(True)
+        self._random_line_action.setEnabled(True)
         self.setWindowTitle(f"SEG-Y 3D Viewer — {os.path.basename(path)}")
         self._refresh_slice()
         self.statusBar().showMessage(
@@ -179,6 +243,13 @@ class MainWindow(QMainWindow):
             f"T {volume.twt[0]:.0f}–{volume.twt[-1]:.0f}  "
             f"({'lazy' if volume.lazy else 'in-memory'})"
         )
+
+    def _load_failed(self, message: str) -> None:
+        if self._load_progress is not None:
+            self._load_progress.reset()
+            self._load_progress = None
+        self._load_worker = None
+        QMessageBox.critical(self, "Load error", message)
 
     def _prompt_manual_dims(self, path: str) -> Optional[SeismicVolume]:
         n_il, ok = QInputDialog.getInt(self, "Manual geometry", "Number of inlines:", 1, 1)
@@ -199,6 +270,7 @@ class MainWindow(QMainWindow):
             return
         axis = self.controls.axis
         index = self.controls.current_index
+        self.controls.set_index_enabled(True)
         try:
             self._current_slice = slicer.extract_slice(
                 self._volume, axis, index, loader=self._loader
@@ -225,10 +297,52 @@ class MainWindow(QMainWindow):
         self.controls.step(step)
 
     def _on_hover(self, x: float, y: float, axis: str) -> None:
-        self.statusBar().showMessage(f"{axis} {self.controls.current_index}  |  x={x:.1f}  y={y:.1f}")
+        if axis == "random":
+            self.statusBar().showMessage(f"Random line  |  distance={x:.1f}  y={y:.1f}")
+        else:
+            self.statusBar().showMessage(f"{axis} {self.controls.current_index}  |  x={x:.1f}  y={y:.1f}")
 
     def _cycle_colormap(self) -> None:
         self.controls.set_colormap(next_colormap(self.controls.colormap))
+
+    # -- random line ----------------------------------------------------
+    def _open_random_line(self) -> None:
+        if self._volume is None:
+            return
+        dlg = RandomLineDialog(self._volume, self._loader, parent=self)
+        if not dlg.exec():
+            return
+        vertices = dlg.get_vertices()
+        if len(vertices) < 2:
+            return
+        self.controls.setEnabled(False)
+        self._random_line_action.setEnabled(False)
+        self.statusBar().showMessage("Extracting random line…")
+        worker = RandomLineWorker(self._volume, vertices, self._loader)
+        self._slice_worker = worker
+        worker.finished_ok.connect(self._random_line_ready)
+        worker.failed.connect(self._random_line_failed)
+        worker.start()
+
+    def _random_line_ready(self, sr: SliceResult) -> None:
+        self._current_slice = sr
+        self.controls.setEnabled(True)
+        self.controls.set_index_enabled(False)
+        self._random_line_action.setEnabled(True)
+        self._redraw()
+        self.setWindowTitle(f"SEG-Y 3D Viewer — Random line — {sr.data.shape[0]} traces")
+        self.statusBar().showMessage(f"Random line — {sr.data.shape[0]} traces")
+
+    def _random_line_failed(self, message: str) -> None:
+        self.controls.setEnabled(True)
+        self._random_line_action.setEnabled(True)
+        QMessageBox.critical(self, "Random line error", message)
+
+    # -- two-volume comparison -------------------------------------------
+    def _open_comparison(self) -> None:
+        default = self._volume.file_path if self._volume is not None else None
+        dlg = ComparisonDialog(default_path1=default, parent=self)
+        dlg.exec()
 
     # -- export ----------------------------------------------------------
     def _quick_export_png(self) -> None:
@@ -236,7 +350,12 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Export", "Load a file and select a slice first.")
             return
         name = self._source_name()
-        default = f"{name}_{self._current_slice.axis}_{self._current_slice.index:04d}.png"
+        if self._current_slice.axis == "random":
+            default = f"{name}_random_line.png"
+            title = f"{name}  random line ({self._current_slice.data.shape[0]} traces)"
+        else:
+            default = f"{name}_{self._current_slice.axis}_{self._current_slice.index:04d}.png"
+            title = f"{name}  {self._current_slice.axis} {self._current_slice.index}"
         path, _ = QFileDialog.getSaveFileName(self, "Export PNG", default, "PNG (*.png)")
         if not path:
             return
@@ -246,7 +365,7 @@ class MainWindow(QMainWindow):
                 colormap=self.controls.colormap,
                 clip_percentile=self.controls.clip,
                 gain=self.controls.gain,
-                title=f"{name}  {self._current_slice.axis} {self._current_slice.index}",
+                title=title,
             )
             self.statusBar().showMessage(f"Saved {path}")
         except Exception as exc:  # noqa: BLE001
@@ -256,12 +375,13 @@ class MainWindow(QMainWindow):
         if self._volume is None or self._current_slice is None:
             QMessageBox.information(self, "Export", "Load a file first.")
             return
-        axis = self.controls.axis
-        values = self._axis_values(axis)
+        is_random = self._current_slice.axis == "random"
+        axis = self._current_slice.axis if is_random else self.controls.axis
+        values = np.array([0]) if is_random else self._axis_values(axis)
         dlg = ExportDialog(
             axis, self.controls.current_index,
             int(values[0]), int(values[-1]),
-            self._source_name(), self,
+            self._source_name(), self, allow_range=not is_random,
         )
         if dlg.exec():
             self._run_export(dlg.options())
@@ -353,5 +473,9 @@ class MainWindow(QMainWindow):
         if self._worker is not None and self._worker.isRunning():
             self._worker.abort()
             self._worker.wait(2000)
+        if self._slice_worker is not None and self._slice_worker.isRunning():
+            self._slice_worker.wait(2000)
+        if self._load_worker is not None and self._load_worker.isRunning():
+            self._load_worker.wait(5000)
         self._loader.close()
         super().closeEvent(event)

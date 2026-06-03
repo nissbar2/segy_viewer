@@ -31,6 +31,10 @@ class SliceResult:
     y_label: str
     x_coords: np.ndarray
     y_coords: np.ndarray
+    # Random-line only: physical IL/XL number for each output trace.
+    # None for inline/xline/time slices.
+    path_inlines: Optional[np.ndarray] = None
+    path_xlines: Optional[np.ndarray] = None
 
 
 def _nearest_index(axis_values: np.ndarray, physical: int) -> int:

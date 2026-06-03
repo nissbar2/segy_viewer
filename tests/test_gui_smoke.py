@@ -46,6 +46,20 @@ def main() -> None:
         win.controls.spin_clip.setValue(95.0)
         win._redraw()
 
+        # Exercise random-line rendering through the main-window completion path.
+        from core.random_line import extract_random_line
+        random_sr = extract_random_line(
+            win._volume,
+            [
+                (win._volume.inlines[0], win._volume.xlines[0]),
+                (win._volume.inlines[-1], win._volume.xlines[-1]),
+            ],
+        )
+        win._random_line_ready(random_sr)
+        assert win._current_slice.axis == "random"
+        assert not win.controls.idx_box.isEnabled()
+        print(f"  rendered random line: shape {random_sr.data.shape}")
+
         # Single exports of each format.
         win.controls.select_axis("inline")
         win._refresh_slice()

@@ -52,20 +52,29 @@ def export_png(
     # Orient: for inline/xline data is (spatial, samples); we want samples
     # down the image, spatial across -> transpose. For time slices data is
     # (inline, xline); keep as-is.
-    if slice_result.axis in ("inline", "xline"):
+    if slice_result.axis in ("inline", "xline", "random"):
         img_data = data.T
     else:
         img_data = data
 
+    nan_mask = ~np.isfinite(img_data)
     clip = symmetric_clip(img_data, clip_percentile)
-    u8 = normalize_to_uint8(img_data, -clip, clip)
+    # Replace non-finite values with 0 before normalisation; they'll be
+    # overwritten with white in the final image.
+    img_clean = np.where(nan_mask, 0.0, img_data)
+    u8 = normalize_to_uint8(img_clean, -clip, clip)
 
     cmap = get_colormap(colormap)
     rgba = (cmap(u8 / 255.0) * 255.0).astype(np.uint8)
+    if nan_mask.any():
+        rgba[nan_mask] = [255, 255, 255, 255]
     image = Image.fromarray(rgba, mode="RGBA").convert("RGB")
 
     if title is None:
-        title = f"{slice_result.axis} {slice_result.index}"
+        if slice_result.axis == "random":
+            title = f"random line ({slice_result.data.shape[0]} traces)"
+        else:
+            title = f"{slice_result.axis} {slice_result.index}"
     image = _annotate(image, title)
 
     image.save(output_path, format="PNG")
@@ -137,7 +146,6 @@ def export_segy(
         )
         for i in range(n_traces):
             f.trace[i] = data[i].astype(np.float32)
-            spatial_coord = int(spatial[i]) if i < len(spatial) else i + 1
             header = {
                 segyio.TraceField.TRACE_SEQUENCE_LINE: i + 1,
                 segyio.TraceField.FieldRecord: i + 1,
@@ -146,14 +154,20 @@ def export_segy(
                 segyio.TraceField.TRACE_SAMPLE_INTERVAL: dt_us,
                 segyio.TraceField.TRACE_SAMPLE_COUNT: n_samples,
             }
-            if is_inline_slice:
-                header[segyio.TraceField.INLINE_3D] = int(slice_result.index)
-                header[segyio.TraceField.CROSSLINE_3D] = spatial_coord
-            elif slice_result.axis == "xline":
-                header[segyio.TraceField.CROSSLINE_3D] = int(slice_result.index)
-                header[segyio.TraceField.INLINE_3D] = spatial_coord
-            else:  # time slice
-                header[segyio.TraceField.INLINE_3D] = spatial_coord
+            if slice_result.axis == "random":
+                header[segyio.TraceField.INLINE_3D] = int(slice_result.path_inlines[i])
+                header[segyio.TraceField.CROSSLINE_3D] = int(slice_result.path_xlines[i])
+                header[segyio.TraceField.CDP] = i + 1
+            else:
+                spatial_coord = int(spatial[i]) if i < len(spatial) else i + 1
+                if is_inline_slice:
+                    header[segyio.TraceField.INLINE_3D] = int(slice_result.index)
+                    header[segyio.TraceField.CROSSLINE_3D] = spatial_coord
+                elif slice_result.axis == "xline":
+                    header[segyio.TraceField.CROSSLINE_3D] = int(slice_result.index)
+                    header[segyio.TraceField.INLINE_3D] = spatial_coord
+                else:  # time slice
+                    header[segyio.TraceField.INLINE_3D] = spatial_coord
             f.header[i] = header
     return output_path
 

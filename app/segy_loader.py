@@ -19,6 +19,47 @@ import segyio
 
 from core.volume import SeismicVolume
 
+
+def _read_trace_xy(
+    f, n_il: int, n_xl: int
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    """Read real-world XY coordinates from trace headers.
+
+    Prefers CDP_X/CDP_Y; falls back to SourceX/SourceY. Applies
+    SourceGroupScalar to each trace individually.
+
+    Returns two (n_il, n_xl) float64 arrays, or (None, None) if no
+    non-zero coordinates are found.
+    """
+    try:
+        raw_scalar = np.asarray(
+            f.attributes(segyio.TraceField.SourceGroupScalar)[:], dtype=np.float64
+        )
+        cdpx = np.asarray(f.attributes(segyio.TraceField.CDP_X)[:], dtype=np.float64)
+        cdpy = np.asarray(f.attributes(segyio.TraceField.CDP_Y)[:], dtype=np.float64)
+        srcx = np.asarray(f.attributes(segyio.TraceField.SourceX)[:], dtype=np.float64)
+        srcy = np.asarray(f.attributes(segyio.TraceField.SourceY)[:], dtype=np.float64)
+    except Exception:
+        return None, None
+
+    # Avoid division by zero: replace scalar == 0 with 1 before using as divisor.
+    safe_neg = np.where(raw_scalar < 0, -raw_scalar, 1.0)
+
+    def _apply(vals: np.ndarray) -> np.ndarray:
+        return np.where(
+            raw_scalar > 0, vals * raw_scalar,
+            np.where(raw_scalar < 0, vals / safe_neg, vals),
+        )
+
+    if np.any(cdpx != 0) or np.any(cdpy != 0):
+        x, y = _apply(cdpx), _apply(cdpy)
+    elif np.any(srcx != 0) or np.any(srcy != 0):
+        x, y = _apply(srcx), _apply(srcy)
+    else:
+        return None, None
+
+    return x.reshape(n_il, n_xl), y.reshape(n_il, n_xl)
+
 # Above this in-memory cube size, switch to lazy slice-on-demand reads.
 LAZY_THRESHOLD_BYTES = 2 * 1024 ** 3  # 2 GB
 
@@ -49,6 +90,8 @@ class SegyLoader:
         self._handle = None
         self._il_index = None   # maps inline number -> nothing; segyio handles it
         self._volume: Optional[SeismicVolume] = None
+        self._cached_il = None
+        self._cached_plane = None
 
     # -- context manager -------------------------------------------------
     def __enter__(self) -> "SegyLoader":
@@ -63,6 +106,8 @@ class SegyLoader:
                 self._handle.close()
             finally:
                 self._handle = None
+        self._cached_il = None
+        self._cached_plane = None
 
     # -- public API ------------------------------------------------------
     def load(self, file_path: str, manual_dims: Optional[Tuple[int, int]] = None) -> SeismicVolume:
@@ -88,7 +133,7 @@ class SegyLoader:
 
     # -- structured (geometry detected) ----------------------------------
     def _load_structured(self, file_path: str) -> SeismicVolume:
-        # First, probe geometry and metadata with a context-managed handle.
+        # First, probe geometry, metadata, and coordinates with a context handle.
         with segyio.open(file_path, "r", ignore_geometry=False) as f:
             f.mmap()
             inlines = np.asarray(f.ilines, dtype=np.int64)
@@ -96,7 +141,9 @@ class SegyLoader:
             twt = np.asarray(f.samples, dtype=np.float64)
             sample_interval = segyio.tools.dt(f) / 1000.0  # us -> ms
             bin_hdr = _binary_header_dict(f)
-            nbytes = len(inlines) * len(xlines) * len(twt) * 4
+            n_il, n_xl = len(inlines), len(xlines)
+            nbytes = n_il * n_xl * len(twt) * 4
+            trace_x, trace_y = _read_trace_xy(f, n_il, n_xl)
 
             if nbytes <= LAZY_THRESHOLD_BYTES:
                 cube = segyio.tools.cube(f).astype(np.float32)
@@ -109,6 +156,8 @@ class SegyLoader:
                     binary_header=bin_hdr,
                     data=cube,
                     lazy=False,
+                    trace_x=trace_x,
+                    trace_y=trace_y,
                 )
 
         # Lazy mode: reopen and keep the handle.
@@ -123,6 +172,8 @@ class SegyLoader:
             binary_header=bin_hdr,
             data=None,
             lazy=True,
+            trace_x=trace_x,
+            trace_y=trace_y,
         )
         return self._volume
 
@@ -154,6 +205,7 @@ class SegyLoader:
             cube = raw.reshape(n_il, n_xl, n_samples)
             inlines = np.arange(1, n_il + 1, dtype=np.int64)
             xlines = np.arange(1, n_xl + 1, dtype=np.int64)
+            trace_x, trace_y = _read_trace_xy(f, n_il, n_xl)
             return SeismicVolume(
                 inlines=inlines,
                 xlines=xlines,
@@ -163,6 +215,8 @@ class SegyLoader:
                 binary_header=bin_hdr,
                 data=cube,
                 lazy=False,
+                trace_x=trace_x,
+                trace_y=trace_y,
             )
 
     # -- lazy slice readers ----------------------------------------------
@@ -177,6 +231,18 @@ class SegyLoader:
     def read_timeslice(self, sample_pos: int) -> np.ndarray:
         self._require_handle()
         return np.asarray(self._handle.depth_slice[sample_pos], dtype=np.float32)
+
+    def read_trace(self, il_number: int, xl_number: int) -> np.ndarray:
+        """Read one trace in lazy mode, caching the current inline plane."""
+        self._require_handle()
+        if self._cached_il != il_number:
+            self._cached_plane = np.asarray(
+                self._handle.iline[il_number], dtype=np.float32
+            )
+            self._cached_il = il_number
+        xlines = np.asarray(self._handle.xlines)
+        xl_pos = int(np.argmin(np.abs(xlines - xl_number)))
+        return self._cached_plane[xl_pos]
 
     def _require_handle(self) -> None:
         if self._handle is None:

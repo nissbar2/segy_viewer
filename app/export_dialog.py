@@ -31,12 +31,14 @@ class ExportDialog(QDialog):
         axis_max: int,
         default_name: str,
         parent=None,
+        allow_range: bool = True,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Export")
         self._axis = axis
         self._default_name = default_name
         self._build(current_index, axis_min, axis_max)
+        self.rb_range.setEnabled(allow_range)
 
     def _build(self, current_index: int, axis_min: int, axis_max: int) -> None:
         root = QVBoxLayout(self)
